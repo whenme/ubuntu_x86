@@ -4,17 +4,20 @@ TempPath=temp
 RootfsPath=$TempPath/rootfs
 DownloadPath=$TempPath/download
 
-AddDiskSize=0
 SeedFile=seed.iso
 UsrDataFile=user-data
 MetaDataFile=meta-data
 ImageFile=ubuntu.img
+# Sparse disk the installer writes to. The finished image is shrunk to the rootfs.
+InstallDiskSize=32G
+# Free space left in the rootfs when the image is shrunk, in MB.
+RootfsMarginMb=1024
 
 function help_usage()
 {
     echo "command guide:"
     echo "  build-image.sh -f filename -b -u -r 1/0 -k 5.17 -h"
-    echo "    -f|--file:          preinstalled(.img.xz)/install(.iso)/image(.img, .hdd) file"
+    echo "    -f|--file:          install(.iso)/image(.img, .hdd) file"
     echo "    -b|--build:         build ubuntu image"
     echo "    -r|--rootfs_update: rootfs update manually. 1-mount rootfs, 0-umount rootfs"
     echo "    -u|--run:           run image with qemu"
@@ -22,10 +25,8 @@ function help_usage()
     echo "    -h|--help:          help"
     echo #empty line
     echo "modify parameters defined in param.json before run with root"
-    echo "As gparted need GUI support, please run in ubuntu-desktop"
-    echo "recommanded disk size: server-5G(5000), desktop-15.7G(15700). modify it in param.json"
-    echo "iso file download path:  https://releases.ubuntu.com/24.04"
-    echo "The generated image file name is {hostname}.img. hostname is defined in param.json"
+    echo "The image is shrunk to the installed rootfs plus ${RootfsMarginMb}MB free space"
+    echo "The generated image file name is {hostname}-server.img or {hostname}-desktop.img"
     echo #empty line
     echo "rootfs_update: update/configure rootfs manually with chroot. mounted rootfs path: temp/rootfs"
     echo "  mount rootfs:            build-image.sh -f ubuntu.img -r 1"
@@ -83,9 +84,6 @@ function init_build_param()
     local pkgName=$(dpkg-query -s jq |grep install)
     [ -z "$pkgName" ] && apt-get install -y jq
 
-    ParamOsType=$(jq -r -c .common.os_type $jsonfile)
-    [[ $ParamOsType == "null" ]] && exit_with_error "os_type is not set in $jsonfile"
-
     ParamKernelVersion=$(jq -r -c .common.kernel_version $jsonfile)
 
     ParamDefaultUser=$(jq -r -c .common.default_user $jsonfile)
@@ -105,10 +103,6 @@ function init_build_param()
     ParamGrubCmd=$(jq -r -c .common.grub_cmd_default $jsonfile)
     [[ $ParamGrubCmd == "null" ]] && ParamGrubCmd="quiet splash"
 
-    ParamDiskSize=$(jq -r -c .common.disk_size $jsonfile)
-    ParamAddSize=$(jq -r -c .common.add_size $jsonfile)
-    ParamPackage=$(jq -r -c .$ParamOsType.package $jsonfile)
-
     #create temp directory
     [ ! -d $RootfsPath ] && mkdir -p $RootfsPath
 
@@ -117,10 +111,14 @@ function init_build_param()
     [ -z "$pkgName" ] && apt-get install -y qemu-system-x86
     pkgName=$(dpkg-query -s kpartx |grep install)
     [ -z "$pkgName" ] && apt-get install -y kpartx
-    pkgName=$(dpkg-query -s gparted |grep install)
-    [ -z "$pkgName" ] && apt-get install -y gparted
     pkgName=$(dpkg-query -s cloud-image-utils |grep install)
     [ -z "$pkgName" ] && apt-get install -y cloud-image-utils
+    pkgName=$(dpkg-query -s parted |grep install)
+    [ -z "$pkgName" ] && apt-get install -y parted
+    pkgName=$(dpkg-query -s gdisk |grep install)
+    [ -z "$pkgName" ] && apt-get install -y gdisk
+    pkgName=$(dpkg-query -s e2fsprogs |grep install)
+    [ -z "$pkgName" ] && apt-get install -y e2fsprogs
 }
 
 function init_image_env()
@@ -143,7 +141,7 @@ function init_image_env()
         mount -t ext4 /dev/mapper/$(basename $loopdev)p3 $RootfsPath
         mount -t vfat /dev/mapper/$(basename $loopdev)p2 $RootfsPath/boot/efi
     else
-        #preinstalled image with 2 partitions
+        #image with 2 partitions (efi + rootfs)
         local mapdev=$(ls /dev/mapper | grep $(basename $loopdev) |grep p2)
         if [[ "$mapdev" =~ "p2" ]]; then  #included p2
             # it is /dev/loopx/p2 and p1
@@ -240,6 +238,12 @@ function update_kernel()
 
 function configure_os_image()
 {
+    # tool/ scripts are copied only into an ubuntu server image
+    if [ "$ParamOsType" != "server" ]; then
+        echo "skip tool files for ubuntu $ParamOsType"
+        return
+    fi
+
     local resizeFile=resize_partition.sh
     if [ -f tool/$resizeFile ]; then
         cp tool/$resizeFile $RootfsPath/lib/modules
@@ -303,23 +307,6 @@ function configure_ubuntu()
     configure_os_image
 }
 
-function increase_image_size()
-{
-    #increase disk size
-    if [ $ParamAddSize -gt 0 ]; then
-        local addSize=M
-        addSize=$ParamAddSize$addSize
-        qemu-img resize $ImageFile +$addSize
-
-        #increase disk size manually
-        local loopdev=$(losetup -f)
-        losetup $loopdev $ImageFile
-        partprobe $loopdev      #refresh partition
-        gparted $loopdev        #add unpartitioned space to rootfs manually
-        losetup -d $loopdev
-    fi
-}
-
 #param: $1: 1-mount, 0-umount
 function handle_rootfs()
 {
@@ -336,12 +323,8 @@ function handle_input_file()
     [ ! -f $fileName ] && exit_with_error "file $fileName not exist. Please download it"
 
     local extension=${fileName##*.}
-    if [ "$extension" == "xz" ]; then    #xz file, decompress it
-        local tempFile=${fileName%.*}    #remove . and right char
-        xz -d -k $fileName
-        [[ $? != 0 ]] && exit_with_error "failed to decompress $fileName"
-        mv $tempFile $ImageFile
-        BuildType=xz
+    if [ "$extension" == "xz" ]; then
+        exit_with_error "preinstalled .xz image is not supported. Use an .iso installer or an .img/.hdd image"
     elif [ "$extension" == "img" ] || [ "$extension" == "hdd" ]; then #img file, no decompress
         if [ "$fileName" != "$ImageFile" ]; then
             cp -f $fileName $ImageFile
@@ -351,7 +334,29 @@ function handle_input_file()
     elif [ "$extension" == "iso" ]; then #iso file, install image
         IsoFileName=$fileName
         BuildType=iso
+        detect_os_type_from_iso "$fileName"
     fi
+}
+
+# server or desktop comes from the iso file name, not param.json
+function detect_os_type_from_iso()
+{
+    local name=$(basename "$1")
+    local lower=$(echo "$name" | tr '[:upper:]' '[:lower:]')
+
+    if [[ $lower == *server* ]]; then
+        ParamOsType=server
+    elif [[ $lower == *desktop* ]]; then
+        ParamOsType=desktop
+    else
+        exit_with_error "iso file name must contain server or desktop: $name"
+    fi
+
+    echo "iso $name is ubuntu $ParamOsType"
+    ImageFile=${ParamHostname}-${ParamOsType}.img
+    echo "output image file $ImageFile"
+    ParamPackage=$(jq -r -c .$ParamOsType.package param.json)
+    [[ $ParamPackage == "null" ]] && ParamPackage=""
 }
 
 function install_iso_image()
@@ -361,11 +366,9 @@ function install_iso_image()
 
     [ ! -f $MetaDataFile ] && touch $MetaDataFile
 
-    [ -f $ImageFile ] && rm $ImageFile
-    #create target disk
-    local diskSize=M
-    diskSize=$ParamDiskSize$diskSize
-    truncate -s $diskSize $ImageFile
+    [ -f $ImageFile ] && rm -f $ImageFile
+    # Sparse scratch disk. shrink_image_to_rootfs sets the final size.
+    truncate -s $InstallDiskSize $ImageFile
 
     [ -f $SeedFile ] && rm $SeedFile
     cloud-localds $SeedFile $UsrDataFile $MetaDataFile
@@ -381,12 +384,152 @@ function install_iso_image()
     [ -f $SeedFile ] && rm -f $SeedFile
 }
 
+function release_loop()
+{
+    local loopdev=$1
+    [ -z "$loopdev" ] && return
+    if losetup "$loopdev" >/dev/null 2>&1; then
+        kpartx -dv "$loopdev" >/dev/null 2>&1
+        losetup -d "$loopdev"
+    fi
+}
+
+# Shrink the image so it holds the installed rootfs plus RootfsMarginMb free space.
+# The rootfs must be the last partition. Called after the image is unmounted.
+# Ubuntu 24.04+ rootfs uses ext4 orphan_file, so the host e2fsprogs must be >= 1.47.
+function shrink_image_to_rootfs()
+{
+    echo "shrink image to installed rootfs size..."
+    [ ! -f "$ImageFile" ] && exit_with_error "ubuntu image $ImageFile is not exist"
+
+    local e2fs_ver
+    e2fs_ver=$(e2fsck -V 2>&1 | awk 'NR==1 {print $2}')
+    if ! dpkg --compare-versions "$e2fs_ver" ge 1.47.0 2>/dev/null; then
+        exit_with_error "e2fsck $e2fs_ver cannot shrink Ubuntu 24.04+ rootfs (orphan_file); need e2fsprogs >= 1.47"
+    fi
+
+    local loopdev=$(losetup -f)
+    [[ -z $loopdev ]] && exit_with_error "cannot found available loop device"
+    losetup "$loopdev" "$ImageFile"
+    kpartx -av "$loopdev"
+    sleep 1
+
+    local mapbase=$(basename "$loopdev")
+    local rootpart=""
+    local part fstype
+    for part in /dev/mapper/${mapbase}p*; do
+        [ -b "$part" ] || continue
+        fstype=$(blkid -c /dev/null -o value -s TYPE "$part" 2>/dev/null || true)
+        if [ "$fstype" = "ext4" ]; then
+            rootpart=$part
+        fi
+    done
+    if [ -z "$rootpart" ]; then
+        release_loop "$loopdev"
+        exit_with_error "cannot find ext4 rootfs partition"
+    fi
+
+    local lastpart=$(ls -1 /dev/mapper/${mapbase}p* | sort -V | tail -1)
+    if [ "$rootpart" != "$lastpart" ]; then
+        release_loop "$loopdev"
+        exit_with_error "rootfs $rootpart is not the last partition"
+    fi
+
+    local partnum=${rootpart##*p}
+    echo "shrink rootfs $rootpart (partition $partnum)"
+
+    e2fsck -f -y "$rootpart"
+    local fsck_rc=$?
+    if [ $fsck_rc -ge 4 ]; then
+        release_loop "$loopdev"
+        exit_with_error "e2fsck failed on $rootpart (exit $fsck_rc)"
+    fi
+
+    local min_line min_blocks block_size current_blocks
+    min_line=$(resize2fs -P "$rootpart" 2>&1)
+    echo "$min_line"
+    min_blocks=$(echo "$min_line" | awk '/Estimated minimum size/{print $NF}')
+    block_size=$(tune2fs -l "$rootpart" | awk '/Block size:/{print $3}')
+    current_blocks=$(tune2fs -l "$rootpart" | awk '/Block count:/{print $3}')
+    if [ -z "$min_blocks" ] || [ -z "$block_size" ] || [ -z "$current_blocks" ]; then
+        release_loop "$loopdev"
+        exit_with_error "failed to read rootfs size"
+    fi
+
+    local margin_blocks=$(( RootfsMarginMb * 1024 * 1024 / block_size ))
+    local target_blocks=$(( min_blocks + margin_blocks ))
+    if [ "$target_blocks" -ge "$current_blocks" ]; then
+        echo "rootfs already has less than ${RootfsMarginMb}MB free, skip shrink"
+        release_loop "$loopdev"
+        return
+    fi
+
+    echo "shrink rootfs from $current_blocks to $target_blocks blocks"
+    if ! resize2fs "$rootpart" "$target_blocks"; then
+        release_loop "$loopdev"
+        exit_with_error "resize2fs failed"
+    fi
+
+    # resize2fs may round the requested size
+    local blocks fs_bytes
+    blocks=$(tune2fs -l "$rootpart" | awk '/Block count:/{print $3}')
+    block_size=$(tune2fs -l "$rootpart" | awk '/Block size:/{print $3}')
+    fs_bytes=$(( blocks * block_size ))
+
+    # Partition maps must be gone before the partition table is rewritten.
+    kpartx -dv "$loopdev"
+    sleep 1
+
+    local sector=512
+    local align_s=2048
+    local start_s old_end fs_sectors end_incl fs_last
+    start_s=$(parted -m "$loopdev" unit s print | awk -F: -v n="$partnum" '$1==n {gsub(/s/,"",$2); print $2}')
+    old_end=$(parted -m "$loopdev" unit s print | awk -F: -v n="$partnum" '$1==n {gsub(/s/,"",$3); print $3}')
+    if [ -z "$start_s" ] || [ -z "$old_end" ]; then
+        release_loop "$loopdev"
+        exit_with_error "failed to read partition $partnum"
+    fi
+
+    fs_sectors=$(( (fs_bytes + sector - 1) / sector ))
+    fs_last=$(( start_s + fs_sectors - 1 ))
+    end_incl=$(( (fs_last + align_s) / align_s * align_s ))
+
+    parted ---pretend-input-tty "$loopdev" unit s resizepart "$partnum" "${end_incl}s" <<EOF
+yes
+EOF
+    if [ $? -ne 0 ]; then
+        release_loop "$loopdev"
+        exit_with_error "failed to shrink partition $partnum"
+    fi
+
+    local got_end
+    got_end=$(parted -m "$loopdev" unit s print | awk -F: -v n="$partnum" '$1==n {gsub(/s/,"",$3); print $3}')
+    if [ -z "$got_end" ] || [ "$got_end" -lt "$fs_last" ] || [ "$got_end" -ge "$old_end" ]; then
+        release_loop "$loopdev"
+        exit_with_error "partition shrink did not apply (end sector ${got_end:-none})"
+    fi
+
+    # One extra 1MB holds the backup GPT after the last partition.
+    local img_bytes=$(( (got_end + 1 + align_s) * sector ))
+    sync
+    release_loop "$loopdev"
+    truncate -s "$img_bytes" "$ImageFile"
+
+    loopdev=$(losetup -f)
+    [[ -z $loopdev ]] && exit_with_error "cannot found available loop device"
+    losetup "$loopdev" "$ImageFile"
+    if ! sgdisk -e "$loopdev"; then
+        release_loop "$loopdev"
+        exit_with_error "failed to rewrite the backup GPT"
+    fi
+    release_loop "$loopdev"
+
+    echo "image shrunk to $(( img_bytes / 1024 / 1024 ))MB"
+}
+
 function build_image()
 {
-    if [ "$BuildType" == "xz" ]; then
-        echo "build ubuntu with preinstalled image..."
-        increase_image_size
-    elif [ "$BuildType" == "iso" ]; then
+    if [ "$BuildType" == "iso" ]; then
         echo "build ubuntu with iso image..."
         install_iso_image
     fi
@@ -396,6 +539,7 @@ function build_image()
     #update image kernel
     update_kernel 0
     close_image_env
+    shrink_image_to_rootfs
     echo "end of building ubuntu!"
 }
 
